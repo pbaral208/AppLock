@@ -42,9 +42,12 @@ class AppLockAccessibilityService : AccessibilityService() {
     @Volatile
     private var isDreaming = false
 
-    // Per package: labels of its screensaver services that no activity of the package
-    // uses. A window titled with one of these is the screensaver, not the app.
-    private val screensaverOnlyLabels = HashMap<String, Set<String>>()
+    // Per package that provides a screensaver: the labels of its screensaver services
+    // that none of its activities use (a window titled with one is the screensaver),
+    // and its activity class names. Null for packages without such a screensaver.
+    private class ScreensaverInfo(val labels: Set<String>, val activityClasses: Set<String>)
+
+    private val screensaverInfo = HashMap<String, ScreensaverInfo?>()
 
     private var overlayManager: LockScreenOverlayManager? = null
     private lateinit var mainHandler: Handler
@@ -62,7 +65,8 @@ class AppLockAccessibilityService : AccessibilityService() {
         // package of the app that provides the dream.
         private const val DREAM_ACTIVITY_CLASS = "android.service.dreams.DreamActivity"
         private const val WINDOW_RECHECK_DELAY_MS = 60L
-        private const val WINDOW_RECHECK_MAX_ATTEMPTS = 10
+        // The screensaver's window can take ~3 s to be listed while it fades in.
+        private const val WINDOW_RECHECK_MAX_ATTEMPTS = 70
 
         @Volatile
         var isServiceRunning = false
@@ -220,7 +224,18 @@ class AppLockAccessibilityService : AccessibilityService() {
             return true
         }
         val packageName = event.packageName?.toString() ?: return false
-        return when (classifyWindow(packageName, event.windowId)) {
+        if (packageName !in appLockRepository.getLockedApps()) return false
+        val info = getScreensaverInfo(packageName) ?: return false
+
+        // An activity of the app opened: Activity reports its own class name here, while
+        // the screensaver's window reports a view class. Lock without waiting.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            event.className?.toString() in info.activityClasses
+        ) {
+            return false
+        }
+
+        return when (classifyWindow(info, event.windowId)) {
             WindowKind.SCREENSAVER -> {
                 onScreensaverStarted()
                 true
@@ -239,23 +254,14 @@ class AppLockAccessibilityService : AccessibilityService() {
 
     private enum class WindowKind { SCREENSAVER, APP, UNKNOWN }
 
-    /**
-     * SCREENSAVER if the window is titled with one of the package's screensaver labels
-     * that none of its activities use, UNKNOWN if the window is not listed yet, and APP
-     * otherwise (including every package that has no screensaver or is not locked).
-     */
-    private fun classifyWindow(packageName: String, windowId: Int): WindowKind {
-        if (packageName !in appLockRepository.getLockedApps()) return WindowKind.APP
-        val labels = screensaverOnlyLabels.getOrPut(packageName) {
-            getScreensaverOnlyLabels(packageName)
-        }
-        if (labels.isEmpty()) return WindowKind.APP
+    /** UNKNOWN while the window is not listed yet. */
+    private fun classifyWindow(info: ScreensaverInfo, windowId: Int): WindowKind {
         val window = try {
             windows.firstOrNull { it.id == windowId }
         } catch (e: Exception) {
             null
         } ?: return WindowKind.UNKNOWN
-        return if (window.title?.toString() in labels) WindowKind.SCREENSAVER else WindowKind.APP
+        return if (window.title?.toString() in info.labels) WindowKind.SCREENSAVER else WindowKind.APP
     }
 
     private var pendingRecheckWindowId = -1
@@ -271,7 +277,8 @@ class AppLockAccessibilityService : AccessibilityService() {
                     pendingRecheckWindowId = -1
                     return@postDelayed
                 }
-                val kind = classifyWindow(packageName, windowId)
+                val info = getScreensaverInfo(packageName)
+                val kind = if (info == null) WindowKind.APP else classifyWindow(info, windowId)
                 if (kind == WindowKind.UNKNOWN && attempt < WINDOW_RECHECK_MAX_ATTEMPTS) {
                     recheckWindowLater(packageName, windowId, attempt + 1)
                     return@postDelayed
@@ -290,24 +297,31 @@ class AppLockAccessibilityService : AccessibilityService() {
         }, WINDOW_RECHECK_DELAY_MS)
     }
 
-    private fun getScreensaverOnlyLabels(packageName: String): Set<String> {
+    private fun getScreensaverInfo(packageName: String): ScreensaverInfo? {
+        return screensaverInfo.getOrPut(packageName) { loadScreensaverInfo(packageName) }
+    }
+
+    private fun loadScreensaverInfo(packageName: String): ScreensaverInfo? {
         return try {
             val dreamIntent = Intent(DreamService.SERVICE_INTERFACE).setPackage(packageName)
             val dreamLabels = packageManager.queryIntentServices(dreamIntent, 0)
                 .map { it.loadLabel(packageManager).toString() }
                 .toSet()
-            if (dreamLabels.isEmpty()) return emptySet()
+            if (dreamLabels.isEmpty()) return null
 
             val appInfo = packageManager.getApplicationInfo(packageName, 0)
-            val activityLabels = packageManager
+            val activities = packageManager
                 .getPackageInfo(packageName, PackageManager.GET_ACTIVITIES)
                 .activities.orEmpty()
+            val activityLabels = activities
                 .map { it.loadLabel(packageManager).toString() }
                 .toSet() + appInfo.loadLabel(packageManager).toString()
-            dreamLabels - activityLabels
+            val labels = dreamLabels - activityLabels
+            if (labels.isEmpty()) null
+            else ScreensaverInfo(labels, activities.map { it.name }.toSet())
         } catch (e: Exception) {
-            logError("Error reading screensaver labels for $packageName", e)
-            emptySet()
+            logError("Error reading screensaver info for $packageName", e)
+            null
         }
     }
 
@@ -754,6 +768,8 @@ class AppLockAccessibilityService : AccessibilityService() {
             isServiceRunning = false
             LogUtils.d(TAG, "Accessibility service destroyed")
 
+            // Drop pending screensaver re-checks so they cannot run after this service is gone.
+            if (::mainHandler.isInitialized) mainHandler.removeCallbacksAndMessages(null)
             overlayManager?.removeOverlay()
 
             try {
