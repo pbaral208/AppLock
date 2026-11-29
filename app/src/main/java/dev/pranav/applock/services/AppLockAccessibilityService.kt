@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.os.Handler
+import android.service.dreams.DreamService
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -35,6 +36,16 @@ class AppLockAccessibilityService : AccessibilityService() {
     private var lastForegroundPackage = ""
     private var isRecentsOpen: Boolean = false
 
+    // True while a screensaver (Daydream) is running. A screensaver runs inside the
+    // package that provides it (e.g. Google Photos), so without this its window
+    // would look like the locked app being opened.
+    @Volatile
+    private var isDreaming = false
+
+    // Per package: labels of its screensaver services that no activity of the package
+    // uses. A window titled with one of these is the screensaver, not the app.
+    private val screensaverOnlyLabels = HashMap<String, Set<String>>()
+
     private var overlayManager: LockScreenOverlayManager? = null
     private lateinit var mainHandler: Handler
 
@@ -47,6 +58,10 @@ class AppLockAccessibilityService : AccessibilityService() {
         private const val DEVICE_ADMIN_SETTINGS_PACKAGE = "com.android.settings"
         private const val APP_PACKAGE_PREFIX = "dev.pranav.applock"
 
+        // Since Android 12 every screensaver is hosted in this activity, under the
+        // package of the app that provides the dream.
+        private const val DREAM_ACTIVITY_CLASS = "android.service.dreams.DreamActivity"
+
         @Volatile
         var isServiceRunning = false
     }
@@ -54,6 +69,20 @@ class AppLockAccessibilityService : AccessibilityService() {
     private val screenStateReceiver = object: android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             try {
+                when (intent?.action) {
+                    Intent.ACTION_DREAMING_STARTED -> {
+                        LogUtils.d(TAG, "Screensaver started. Ignoring its windows.")
+                        onScreensaverStarted()
+                    }
+
+                    Intent.ACTION_DREAMING_STOPPED -> {
+                        LogUtils.d(TAG, "Screensaver stopped.")
+                        onScreensaverStopped()
+                    }
+
+                    // The device was just unlocked, so no screensaver is running.
+                    Intent.ACTION_USER_PRESENT -> isDreaming = false
+                }
                 if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                     LogUtils.d(TAG, "Screen off detected. Resetting AppLock state.")
                     AppLockManager.isLockScreenShown.set(false)
@@ -81,6 +110,8 @@ class AppLockAccessibilityService : AccessibilityService() {
             val filter = android.content.IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_DREAMING_STARTED)
+                addAction(Intent.ACTION_DREAMING_STOPPED)
             }
             registerReceiver(screenStateReceiver, filter)
         } catch (e: Exception) {
@@ -133,6 +164,10 @@ class AppLockAccessibilityService : AccessibilityService() {
             return
         }
 
+        if (isScreensaverEvent(event)) {
+            return
+        }
+
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.text == packageManager.getApplicationInfo(
                     event.packageName.toString(),
@@ -163,6 +198,100 @@ class AppLockAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             logError("Error processing package locking for $packageName", e)
         }
+    }
+
+    /**
+     * Never lock over a screensaver (Daydream). The dream activity is owned by the app
+     * that provides the screensaver, so a locked app's screensaver (e.g. Google Photos)
+     * would otherwise trigger the lock overlay. The ACTION_DREAMING_STARTED broadcast
+     * can arrive seconds after the screensaver's first window events, so the window
+     * itself is checked too; recognising it marks the screensaver as running until
+     * ACTION_DREAMING_STOPPED. System UI windows (including the dream overlay) are
+     * already skipped through EXCLUDED_APPS.
+     */
+    private fun isScreensaverEvent(event: AccessibilityEvent): Boolean {
+        if (isDreaming) return true
+        val isDreamWindow = (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                event.className?.toString() == DREAM_ACTIVITY_CLASS) ||
+                isScreensaverWindow(event)
+        if (isDreamWindow) {
+            LogUtils.d(TAG, "Screensaver window from ${event.packageName}. Not locking.")
+            onScreensaverStarted()
+            return true
+        }
+        return false
+    }
+
+    private fun isScreensaverWindow(event: AccessibilityEvent): Boolean {
+        val packageName = event.packageName?.toString() ?: return false
+        if (packageName !in appLockRepository.getLockedApps()) return false
+        val labels = screensaverOnlyLabels.getOrPut(packageName) {
+            getScreensaverOnlyLabels(packageName)
+        }
+        if (labels.isEmpty()) return false
+        val title = try {
+            windows.firstOrNull { it.id == event.windowId }?.title?.toString()
+        } catch (e: Exception) {
+            null
+        }
+        return title != null && title in labels
+    }
+
+    private fun getScreensaverOnlyLabels(packageName: String): Set<String> {
+        return try {
+            val dreamIntent = Intent(DreamService.SERVICE_INTERFACE).setPackage(packageName)
+            val dreamLabels = packageManager.queryIntentServices(dreamIntent, 0)
+                .map { it.loadLabel(packageManager).toString() }
+                .toSet()
+            if (dreamLabels.isEmpty()) return emptySet()
+
+            val appInfo = packageManager.getApplicationInfo(packageName, 0)
+            val activityLabels = packageManager
+                .getPackageInfo(packageName, PackageManager.GET_ACTIVITIES)
+                .activities.orEmpty()
+                .map { it.loadLabel(packageManager).toString() }
+                .toSet() + appInfo.loadLabel(packageManager).toString()
+            dreamLabels - activityLabels
+        } catch (e: Exception) {
+            logError("Error reading screensaver labels for $packageName", e)
+            emptySet()
+        }
+    }
+
+    /**
+     * Marks the screensaver as running and hides a lock screen that was already up
+     * (e.g. someone tried to open a locked app and walked away), so it is not drawn on
+     * top of the screensaver. The locked app stays covered by the screensaver, and it is
+     * locked again when its window comes back after the screensaver ends.
+     */
+    private fun onScreensaverStarted() {
+        isDreaming = true
+        if (AppLockManager.isLockScreenShown.get()) {
+            mainHandler.post {
+                overlayManager?.removeOverlay()
+                AppLockManager.isLockScreenShown.set(false)
+            }
+        }
+    }
+
+    /**
+     * When the screensaver ends, lock the app in front if it is a locked app. Its own
+     * window events may have been ignored while the stop broadcast was on its way.
+     */
+    private fun onScreensaverStopped() {
+        isDreaming = false
+        mainHandler.postDelayed({
+            try {
+                if (isDreaming || !appLockRepository.isProtectEnabled()) return@postDelayed
+                val packageName = rootInActiveWindow?.packageName?.toString()
+                    ?: return@postDelayed
+                if (isValidPackageForLocking(packageName)) {
+                    processPackageLocking(packageName)
+                }
+            } catch (e: Exception) {
+                logError("Error re-checking lock after screensaver", e)
+            }
+        }, 300)
     }
 
     private fun handleWindowStateChanged(event: AccessibilityEvent) {
