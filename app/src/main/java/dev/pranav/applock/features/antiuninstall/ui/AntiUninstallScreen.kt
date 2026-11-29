@@ -58,7 +58,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.drawable.toBitmap
-import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -402,7 +401,7 @@ fun AntiUninstallScreen(
                 Column(Modifier.fillMaxWidth(0.8f)) {
                     Text(
                         text = when (shizukuState) {
-                            ShizukuState.NOT_INSTALLED -> "Shizuku is required to configure Anti-Uninstall protection without root.\n\nPlease install Shizuku from the Play Store or GitHub to continue."
+                            ShizukuState.NOT_INSTALLED -> "Shizuku is required to configure Anti-Uninstall protection without root.\n\nPlease install Shizuku to continue."
                             ShizukuState.NOT_RUNNING -> "Shizuku is installed, but the background service has not been started yet (Binder hasn't been received).\n\nPlease open the Shizuku application and start the service via Wireless Debugging or Root."
                             ShizukuState.PERMISSION_DENIED -> "Shizuku is active, but this application needs your permission authorization to configure package restrictions.\n\nThankfully, Shizuku is only used while blocking/unblocking uninstalls, so it doesn't need to stay running forever!"
                             else -> ""
@@ -416,11 +415,7 @@ fun AntiUninstallScreen(
                     onClick = {
                         when (shizukuState) {
                             ShizukuState.NOT_INSTALLED -> {
-                                val intent = Intent(
-                                    Intent.ACTION_VIEW,
-                                    "https://play.google.com/store/apps/details?id=${ShizukuProvider.MANAGER_APPLICATION_ID}".toUri()
-                                )
-                                context.startActivity(intent)
+                                navController.popBackStack()
                             }
 
                             ShizukuState.NOT_RUNNING -> {
@@ -441,7 +436,7 @@ fun AntiUninstallScreen(
                 ) {
                     Text(
                         text = when (shizukuState) {
-                            ShizukuState.NOT_INSTALLED -> "Install Shizuku"
+                            ShizukuState.NOT_INSTALLED -> "OK"
                             ShizukuState.NOT_RUNNING -> "Open Shizuku"
                             ShizukuState.PERMISSION_DENIED -> "Grant Permission"
                             else -> "Confirm"
