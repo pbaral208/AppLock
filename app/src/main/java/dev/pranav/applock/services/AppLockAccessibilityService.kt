@@ -511,12 +511,13 @@ class AppLockAccessibilityService : AccessibilityService() {
     }
 
     private fun showLockScreenOverlay(packageName: String, triggeringPackage: String) {
-        if (AppLockManager.isLockScreenShown.get()) return
+        // Claim the flag before posting: checking it here and setting it inside the
+        // posted block let two quick events add two stacked overlays.
+        if (!AppLockManager.isLockScreenShown.compareAndSet(false, true)) return
 
         LogUtils.d(TAG, "Showing overlay for: $packageName")
 
         mainHandler.post {
-            AppLockManager.isLockScreenShown.set(true)
             overlayManager?.showOverlay(
                 lockedPackageName = packageName,
                 triggeringPackageName = triggeringPackage,
