@@ -61,6 +61,8 @@ class AppLockAccessibilityService : AccessibilityService() {
         // Since Android 12 every screensaver is hosted in this activity, under the
         // package of the app that provides the dream.
         private const val DREAM_ACTIVITY_CLASS = "android.service.dreams.DreamActivity"
+        private const val WINDOW_RECHECK_DELAY_MS = 60L
+        private const val WINDOW_RECHECK_MAX_ATTEMPTS = 10
 
         @Volatile
         var isServiceRunning = false
@@ -211,30 +213,81 @@ class AppLockAccessibilityService : AccessibilityService() {
      */
     private fun isScreensaverEvent(event: AccessibilityEvent): Boolean {
         if (isDreaming) return true
-        val isDreamWindow = (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                event.className?.toString() == DREAM_ACTIVITY_CLASS) ||
-                isScreensaverWindow(event)
-        if (isDreamWindow) {
-            LogUtils.d(TAG, "Screensaver window from ${event.packageName}. Not locking.")
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            event.className?.toString() == DREAM_ACTIVITY_CLASS
+        ) {
             onScreensaverStarted()
             return true
         }
-        return false
+        val packageName = event.packageName?.toString() ?: return false
+        return when (classifyWindow(packageName, event.windowId)) {
+            WindowKind.SCREENSAVER -> {
+                onScreensaverStarted()
+                true
+            }
+
+            WindowKind.UNKNOWN -> {
+                // The window list is updated a moment after the window's first events.
+                // Decide once the window is listed instead of locking over a screensaver.
+                recheckWindowLater(packageName, event.windowId, attempt = 1)
+                true
+            }
+
+            WindowKind.APP -> false
+        }
     }
 
-    private fun isScreensaverWindow(event: AccessibilityEvent): Boolean {
-        val packageName = event.packageName?.toString() ?: return false
-        if (packageName !in appLockRepository.getLockedApps()) return false
+    private enum class WindowKind { SCREENSAVER, APP, UNKNOWN }
+
+    /**
+     * SCREENSAVER if the window is titled with one of the package's screensaver labels
+     * that none of its activities use, UNKNOWN if the window is not listed yet, and APP
+     * otherwise (including every package that has no screensaver or is not locked).
+     */
+    private fun classifyWindow(packageName: String, windowId: Int): WindowKind {
+        if (packageName !in appLockRepository.getLockedApps()) return WindowKind.APP
         val labels = screensaverOnlyLabels.getOrPut(packageName) {
             getScreensaverOnlyLabels(packageName)
         }
-        if (labels.isEmpty()) return false
-        val title = try {
-            windows.firstOrNull { it.id == event.windowId }?.title?.toString()
+        if (labels.isEmpty()) return WindowKind.APP
+        val window = try {
+            windows.firstOrNull { it.id == windowId }
         } catch (e: Exception) {
             null
+        } ?: return WindowKind.UNKNOWN
+        return if (window.title?.toString() in labels) WindowKind.SCREENSAVER else WindowKind.APP
+    }
+
+    private var pendingRecheckWindowId = -1
+
+    private fun recheckWindowLater(packageName: String, windowId: Int, attempt: Int) {
+        if (attempt == 1) {
+            if (pendingRecheckWindowId == windowId) return
+            pendingRecheckWindowId = windowId
         }
-        return title != null && title in labels
+        mainHandler.postDelayed({
+            try {
+                if (isDreaming) {
+                    pendingRecheckWindowId = -1
+                    return@postDelayed
+                }
+                val kind = classifyWindow(packageName, windowId)
+                if (kind == WindowKind.UNKNOWN && attempt < WINDOW_RECHECK_MAX_ATTEMPTS) {
+                    recheckWindowLater(packageName, windowId, attempt + 1)
+                    return@postDelayed
+                }
+                pendingRecheckWindowId = -1
+                if (kind == WindowKind.SCREENSAVER) {
+                    onScreensaverStarted()
+                } else if (isValidPackageForLocking(packageName)) {
+                    // The app itself (or still unknown after the last attempt): lock it.
+                    processPackageLocking(packageName)
+                }
+            } catch (e: Exception) {
+                pendingRecheckWindowId = -1
+                logError("Error re-checking window for $packageName", e)
+            }
+        }, WINDOW_RECHECK_DELAY_MS)
     }
 
     private fun getScreensaverOnlyLabels(packageName: String): Set<String> {
@@ -265,6 +318,7 @@ class AppLockAccessibilityService : AccessibilityService() {
      * locked again when its window comes back after the screensaver ends.
      */
     private fun onScreensaverStarted() {
+        if (!isDreaming) LogUtils.d(TAG, "Screensaver detected. Not locking over it.")
         isDreaming = true
         if (AppLockManager.isLockScreenShown.get()) {
             mainHandler.post {
